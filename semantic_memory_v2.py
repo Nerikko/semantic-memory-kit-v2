@@ -10,7 +10,7 @@ Usage:
     for r in results: print(r.score, r.bm25_score, r.embedding_score, r.text[:80])
 """
 
-import os, json, hashlib, glob
+import os, json, hashlib, glob, re
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -478,3 +478,216 @@ class SemanticMemoryMultiHop(SemanticMemoryFull):
             parts.append("")
 
         return '\n'.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Step 6: SemanticMemoryV3 — all retrieval quality improvements
+# ---------------------------------------------------------------------------
+import re
+from collections import defaultdict
+
+STOPWORDS = {
+    "a","an","the","is","it","in","on","at","to","for","of","and","or","but",
+    "was","are","were","be","been","has","had","have","with","from","by","as",
+    "that","this","which","who","what","when","where","how","did","do","does",
+    "its","their","they","he","she","we","you","i","my","your","his","her",
+    "not","no","so","if","then","than","there","here","will","would","could",
+    "should","may","might","can","about","into","up","out","over","after",
+}
+
+BGE_SMALL = "BAAI/bge-small-en-v1.5"
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+def _sentence_chunks(text: str, source: str,
+                     sentences_per_chunk: int = 4,
+                     overlap: int = 1) -> List[MemoryChunk]:
+    """Sentence-aware chunking — splits on sentence boundaries."""
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+    sentences = [s.strip() for s in sentences if s.strip()]
+    if not sentences:
+        return [MemoryChunk(text.strip(), source, 0)] if text.strip() else []
+
+    chunks = []
+    i = 0
+    while i < len(sentences):
+        window = sentences[i: i + sentences_per_chunk]
+        chunk_text = " ".join(window).strip()
+        if chunk_text:
+            chunks.append(MemoryChunk(chunk_text, source, i))
+        i += max(1, sentences_per_chunk - overlap)
+    return chunks
+
+
+def _rrf_score(rank: int, k: int = 60) -> float:
+    return 1.0 / (k + rank + 1)
+
+
+def _expand_query(query: str, bm25_top_texts: List[str], top_n_entities: int = 3) -> str:
+    """Expand query with morphological variants + entity bridging from BM25 top hits."""
+    words = [w.lower().strip(".,;:?!\"'") for w in query.split() if w.lower() not in STOPWORDS]
+
+    # Morphological variants
+    variants = set(words)
+    for w in words:
+        if w.endswith("ing"):
+            variants.add(w[:-3])
+            variants.add(w[:-3] + "e")
+        elif w.endswith("ed"):
+            variants.add(w[:-2])
+            variants.add(w[:-1])
+        elif w.endswith("s") and len(w) > 3:
+            variants.add(w[:-1])
+        else:
+            variants.add(w + "s")
+            variants.add(w + "ing")
+
+    # Entity bridging: capitalized tokens from BM25 top results not already in query
+    q_lower = query.lower()
+    entities = []
+    for text in bm25_top_texts[:2]:
+        for tok in text.split():
+            t = tok.strip(".,;:?!\"'()")
+            if t and t[0].isupper() and t.lower() not in q_lower and len(t) > 2:
+                entities.append(t)
+    # Pick top unique entities
+    seen = set()
+    unique_entities = []
+    for e in entities:
+        if e.lower() not in seen:
+            seen.add(e.lower())
+            unique_entities.append(e)
+        if len(unique_entities) >= top_n_entities:
+            break
+
+    expanded = query
+    if unique_entities:
+        expanded = query + " " + " ".join(unique_entities)
+    return expanded
+
+
+class SemanticMemoryV3(SemanticMemoryMultiHop):
+    """
+    V3: all retrieval quality improvements.
+    - Sentence-aware chunking
+    - BGE-small embedding model (much better retrieval quality)
+    - Reciprocal Rank Fusion (RRF) instead of weighted alpha sum
+    - Larger candidate pool (rerank_top_n=30)
+    - Query expansion (morphological variants + entity bridging)
+    """
+
+    def __init__(self, memory_dir: str, index_path: str = None,
+                 alpha: float = 0.5, rerank_top_n: int = 30,
+                 model_name: str = BGE_SMALL, use_bge: bool = True):
+        self._use_bge = use_bge
+        self._model_name_override = model_name if use_bge else MODEL_NAME
+        super().__init__(memory_dir, index_path=index_path,
+                         alpha=alpha, rerank_top_n=rerank_top_n)
+
+    @property
+    def model(self):
+        if self._model is None:
+            print(f"Loading embedding model ({self._model_name_override})...")
+            self._model = SentenceTransformer(self._model_name_override)
+        return self._model
+
+    def _encode_query(self, query: str) -> np.ndarray:
+        """BGE models need a prefix for queries."""
+        if self._use_bge:
+            return self.model.encode([BGE_QUERY_PREFIX + query])[0]
+        return self.model.encode([query])[0]
+
+    def _chunk_text(self, text: str, source: str) -> List[MemoryChunk]:
+        """Override: use sentence-aware chunking."""
+        return _sentence_chunks(text, source, sentences_per_chunk=4, overlap=1)
+
+    def query(self, query: str, top_k: int = 5, min_score: float = 0.0,
+              alpha: float = None, rerank: bool = False,
+              mmr: bool = False, mmr_lambda: float = 0.5,
+              source_filter: str = None,
+              fusion: str = "rrf",
+              expand_query: bool = True) -> List[MemoryChunk]:
+        """
+        fusion: "rrf" (default) or "alpha" (weighted sum like v2)
+        expand_query: expand query terms before retrieval
+        """
+        if self._embeddings is None or not self._chunks:
+            print("No index. Run .index() first.")
+            return []
+
+        _alpha = alpha if alpha is not None else self.alpha
+        fetch_n = self.rerank_top_n
+
+        # --- Query expansion ---
+        search_query = query
+        if expand_query and self._bm25:
+            bm25_top = self._bm25.get_top_n(
+                self._tokenize(query),
+                [c.text for c in self._chunks],
+                n=3
+            )
+            search_query = _expand_query(query, bm25_top)
+
+        # --- Embedding scores ---
+        q_emb = self._encode_query(search_query)
+        norms = np.linalg.norm(self._embeddings, axis=1) * np.linalg.norm(q_emb)
+        norms = np.where(norms == 0, 1e-9, norms)
+        emb_scores = np.dot(self._embeddings, q_emb) / norms
+        emb_ranks  = np.argsort(-emb_scores)  # indices sorted best→worst
+
+        # --- BM25 scores ---
+        bm25_raw   = np.array(self._bm25.get_scores(self._tokenize(search_query)))
+        bm25_ranks = np.argsort(-bm25_raw)
+
+        if fusion == "rrf":
+            # Build rank lookup
+            emb_rank_of  = {idx: rank for rank, idx in enumerate(emb_ranks)}
+            bm25_rank_of = {idx: rank for rank, idx in enumerate(bm25_ranks)}
+            hybrid = np.array([
+                _rrf_score(emb_rank_of.get(i, len(self._chunks))) +
+                _rrf_score(bm25_rank_of.get(i, len(self._chunks)))
+                for i in range(len(self._chunks))
+            ])
+        else:
+            # Fallback to alpha weighted sum (normalised)
+            emb_n  = (emb_scores  - emb_scores.min())  / (emb_scores.max()  - emb_scores.min()  + 1e-9)
+            bm25_n = (bm25_raw    - bm25_raw.min())    / (bm25_raw.max()    - bm25_raw.min()    + 1e-9)
+            hybrid = _alpha * bm25_n + (1 - _alpha) * emb_n
+
+        top_indices = np.argsort(-hybrid)[:fetch_n * 2]
+        candidates, seen = [], set()
+        for i in top_indices:
+            chunk = self._chunks[i]
+            if source_filter and source_filter not in chunk.source:
+                continue
+            key = f"{chunk.source}:{chunk.line_start}"
+            if key not in seen:
+                candidates.append(MemoryChunk(
+                    text=chunk.text, source=chunk.source, line_start=chunk.line_start,
+                    score=round(float(hybrid[i]), 4),
+                    bm25_score=round(float(bm25_raw[i]), 3),
+                    embedding_score=round(float(emb_scores[i]), 3),
+                ))
+                seen.add(key)
+            if len(candidates) >= fetch_n:
+                break
+
+        if rerank and len(candidates) > 1:
+            pairs = [(query, c.text) for c in candidates]
+            rs = self.reranker.predict(pairs)
+            for c, s in zip(candidates, rs):
+                c.score = round(float(s), 4)
+            candidates = sorted(candidates, key=lambda c: c.score, reverse=True)
+
+        if mmr and len(candidates) > top_k:
+            indices = []
+            for c in candidates:
+                try:
+                    indices.append(self._chunks.index(c))
+                except ValueError:
+                    indices.append(0)
+            candidate_embs = self._embeddings[indices]
+            candidates = _mmr(q_emb, candidate_embs, candidates, top_k, mmr_lambda)
+            return candidates
+
+        return candidates[:top_k]

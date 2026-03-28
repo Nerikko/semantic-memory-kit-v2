@@ -3,19 +3,36 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org)
 
-Semantic search over AI agent memory files. No vector database. No server. Runs on CPU.
+Semantic search over AI agent memory files. No vector database. No server. Runs entirely on CPU.
 
-Three retrieval modes — use what fits your use case:
+Three retrieval classes — use what fits:
 
-| Class | Retrieval | Use when |
+| Class | Retrieval | Best for |
 |-------|-----------|----------|
-| `SemanticMemory` | BM25 + embeddings, hybrid | Default — best balance of speed and recall |
-| `SemanticMemoryWithRerank` | Hybrid + cross-encoder reranking | Precision matters more than latency |
-| `SemanticMemoryFull` | Hybrid + reranking + MMR + source filter | Production agent memory |
+| `SemanticMemory` | BM25 + embeddings hybrid | Fast, lightweight agents |
+| `SemanticMemoryWithRerank` | Hybrid + cross-encoder reranking | Higher precision |
+| `SemanticMemoryFull` | Hybrid + reranking + MMR + source filter | Production agents |
+| `SemanticMemoryMultiHop` | Full + parent docs + iterative multi-hop | Complex multi-document questions |
 
 > Free core version. [Pro pack on Gumroad](https://sagnelli.gumroad.com/l/rplxp) (€29) — integrations, scripts, agent templates.
 >
 > Main site: https://datis-agent.com
+
+---
+
+## Benchmark — HotpotQA (100 multi-hop questions, 984 distractor documents)
+
+Measured on MacBook Air M4, CPU-only, no GPU, no LLM in the retrieval loop:
+
+| Mode | Recall@1 | Recall@2 | Avg latency |
+|------|----------|----------|-------------|
+| Single-hop (BM25 + embeddings) | 45.0% | **69.5%** | 188ms |
+| Multi-hop 2x | 39.5% | 56.5% | 25ms |
+
+HotpotQA is a public adversarial benchmark with 984 distractor documents specifically designed to fool retrieval systems.
+69.5% Recall@2 with zero infrastructure and no LLM in the loop.
+
+---
 
 ## Install
 
@@ -33,93 +50,33 @@ from semantic_memory_v2 import SemanticMemoryFull
 mem = SemanticMemoryFull("~/.agent/memory")
 mem.index()
 
-# Hybrid BM25 + embeddings + reranking + diversity
 results = mem.query("Stripe payment integration", top_k=3)
 for r in results:
     print(f"[{r.score:.3f}] {r.source}: {r.text[:100]}")
 ```
 
-## Retrieval Pipeline
+## Multi-hop retrieval
 
-```
-Memory files (.md / .txt / .json)
-        │
-        ▼
-  ┌─────────────┐
-  │   Chunker   │  ~400-char overlapping segments
-  └──────┬──────┘
-         │
-         ▼
-  ┌─────────────────────────────────┐
-  │  Hybrid Index                   │
-  │  • BM25 (keyword)               │
-  │  • all-MiniLM-L6-v2 (semantic)  │
-  └──────┬──────────────────────────┘
-         │  alpha * BM25 + (1-alpha) * cosine
-         ▼
-  ┌─────────────┐
-  │  Candidates │  top-N from hybrid score
-  └──────┬──────┘
-         │
-         ▼
-  ┌──────────────────────────────────┐
-  │  Cross-encoder Reranker          │  optional
-  │  ms-marco-MiniLM-L-6-v2         │
-  └──────┬───────────────────────────┘
-         │
-         ▼
-  ┌─────────────┐
-  │  MMR Filter │  optional — removes redundant results
-  └──────┬──────┘
-         │
-         ▼
-  Ranked chunks → inject into model context
-```
-
-## API
-
-### `SemanticMemory(memory_dir, alpha=0.5)`
+For questions that require connecting information across multiple documents:
 
 ```python
-mem = SemanticMemory("~/.agent/memory", alpha=0.5)
-mem.index()
-results = mem.query("database performance", top_k=5)
-```
+from semantic_memory_v2 import SemanticMemoryMultiHop
 
-- `alpha`: BM25 weight. `0.0` = pure embeddings, `1.0` = pure BM25, `0.5` = hybrid (default)
-- Override per query: `mem.query("...", alpha=0.8)`
-
-### `SemanticMemoryWithRerank(memory_dir, rerank_top_n=20)`
-
-```python
-mem = SemanticMemoryWithRerank("~/.agent/memory")
-mem.index()
-results = mem.query("remote access setup", top_k=5, rerank=True)
-```
-
-- `rerank=True` (default): fetch `rerank_top_n` candidates, rerank with cross-encoder
-- `rerank=False`: skip reranking, pure hybrid
-
-### `SemanticMemoryFull(memory_dir)`
-
-```python
-mem = SemanticMemoryFull("~/.agent/memory")
+mem = SemanticMemoryMultiHop("~/.agent/memory")
 mem.index()
 
-# Filter to only recent memory files
-results = mem.query("Stripe setup", top_k=5, source_filter="memory/")
-
-# Diverse results (no 5 chunks from the same file)
-results = mem.query("ETL pipeline", top_k=5, mmr=True, mmr_lambda=0.7)
-
-# Everything
-results = mem.query("agent architecture", top_k=5, rerank=True, mmr=True, source_filter="memory/")
+# Returns full parent documents alongside matching chunks
+context = mem.format_with_parents(
+    "what is the email of the person leading the Databricks project?",
+    top_k=3,
+    multihop=True   # 2 rounds of iterative retrieval
+)
 ```
 
-### Inject into model context
+## Inject into model context
 
 ```python
-context = mem.query_and_format("current project status", top_k=4)
+context = mem.format_with_parents("current project status", top_k=4)
 
 response = client.messages.create(
     model="claude-sonnet-4-6",
@@ -128,30 +85,60 @@ response = client.messages.create(
 )
 ```
 
-## Benchmark
+## API Reference
 
-MacBook Air M4 · CPU-only · 1,000 chunks:
+### `SemanticMemory(memory_dir, alpha=0.5)`
+- `alpha`: BM25 weight — `0.0` = pure embeddings, `1.0` = pure BM25, `0.5` = hybrid
+- `.index()` — scan and embed all `.md`, `.txt`, `.json` files
+- `.query(query, top_k, alpha)` — returns `List[MemoryChunk]`
+- `.query_and_format(query, top_k)` — returns formatted string ready for prompt injection
 
-| Mode | Avg latency | Min latency |
-|------|-------------|-------------|
-| Hybrid (BM25 + embeddings) | 11ms | 5ms |
-| Hybrid + cross-encoder reranking | 514ms | 26ms |
-| Index build (1,000 chunks) | 3.5s | — |
+### `SemanticMemoryFull(memory_dir)`
+Adds to above:
+- `rerank=True` — cross-encoder reranking with `ms-marco-MiniLM-L-6-v2`
+- `mmr=True, mmr_lambda=0.7` — diverse results (no 5 chunks from same file)
+- `source_filter="memory/"` — only return chunks from matching paths
+- `fusion="rrf"` — Reciprocal Rank Fusion instead of weighted alpha
 
-Model sizes: `all-MiniLM-L6-v2` = 22MB · `ms-marco-MiniLM-L-6-v2` = 80MB
+### `SemanticMemoryMultiHop(memory_dir)`
+Adds to above:
+- `.query_with_parents(query, top_k)` — attach full parent document to each result
+- `.query_multihop(query, top_k, hops=2, llm_fn=None)` — iterative retrieval
+- `.format_with_parents(query, top_k, multihop=True)` — formatted context with full docs
 
-## When to Use This vs a Vector Database
+## How it works
 
-**Use this when:**
-- Fewer than ~50,000 memory chunks
-- Zero infrastructure — no server, no Docker, no account
-- Privacy — all data stays local
-- Single-process agent
-
-**Use Chroma / Pinecone / pgvector when:**
-- More than 50,000 chunks
-- Multiple processes need concurrent access
-- Sub-5ms latency required at any scale
+```
+Memory files (.md / .txt / .json)
+        │
+        ▼
+  ┌───────────┐
+  │  Chunker  │  ~400-char overlapping segments
+  └─────┬─────┘
+        │
+        ▼
+  ┌────────────────────────────┐
+  │  Hybrid Index              │
+  │  • BM25 (keyword)          │
+  │  • all-MiniLM-L6-v2 (22MB) │
+  └─────┬──────────────────────┘
+        │  RRF or alpha fusion
+        ▼
+  ┌─────────────┐
+  │  Candidates │  top-30 from hybrid
+  └─────┬───────┘
+        │
+        ▼  (optional)
+  ┌──────────────────────────────┐
+  │  Cross-encoder Reranker      │
+  │  ms-marco-MiniLM-L-6-v2      │
+  └─────┬────────────────────────┘
+        │
+        ▼  (optional)
+  ┌─────────────┐
+  │  MMR Filter │  diverse results
+  └─────────────┘
+```
 
 ## Requirements
 
