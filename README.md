@@ -28,6 +28,8 @@ Measured on MacBook Air M4, CPU-only, no GPU, no LLM in the retrieval loop:
 |------|----------|----------|-------------|
 | Single-hop (BM25 + embeddings) | 45.0% | **69.5%** | 188ms |
 | Multi-hop 2x | 39.5% | 56.5% | 25ms |
+| V3 BGE+alpha | 41.0% | 64.5% | 17ms |
+| V3 BGE+RRF+expand | 38.0% | 61.5% | 21ms |
 
 HotpotQA is a public adversarial benchmark with 984 distractor documents specifically designed to fool retrieval systems.
 69.5% Recall@2 with zero infrastructure and no LLM in the loop.
