@@ -358,3 +358,123 @@ class SemanticMemoryFull(SemanticMemoryWithRerank):
                 return candidates
 
         return candidates[:top_k]
+
+
+# ---------------------------------------------------------------------------
+# Step 5: Parent document retrieval (A) + Iterative multi-hop retrieval (C)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MemoryChunk:
+    text: str
+    source: str
+    line_start: int
+    score: float = 0.0
+    bm25_score: float = 0.0
+    embedding_score: float = 0.0
+    parent_text: str = ""   # full parent document text
+
+
+class SemanticMemoryMultiHop(SemanticMemoryFull):
+    """
+    Extends SemanticMemoryFull with:
+    A) Parent document retrieval — returns full source doc alongside the matching chunk
+    C) Iterative multi-hop retrieval — 2-3 rounds of retrieval with LLM-guided sub-queries
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._parent_docs: dict = {}  # source_path -> full text
+
+    def index(self, patterns=None):
+        """Index chunks + store full parent documents."""
+        if patterns is None:
+            patterns = ["**/*.md", "**/*.txt", "**/*.json"]
+
+        self._parent_docs = {}
+        for pattern in patterns:
+            for path in self.memory_dir.glob(pattern):
+                if path.name.startswith('.'):
+                    continue
+                try:
+                    self._parent_docs[str(path)] = path.read_text(encoding='utf-8', errors='ignore')
+                except Exception:
+                    pass
+
+        super().index(patterns)
+
+    def query_with_parents(self, query: str, top_k: int = 5, **kwargs) -> List[MemoryChunk]:
+        """
+        Option A: retrieve chunks, attach full parent document text to each result.
+        The model can then read the full doc for context instead of just the chunk.
+        """
+        results = super().query(query, top_k=top_k, **kwargs)
+        for r in results:
+            r.parent_text = self._parent_docs.get(r.source, r.text)
+        return results
+
+    def query_multihop(self, query: str, top_k: int = 5,
+                       hops: int = 2, llm_fn=None, **kwargs) -> List[MemoryChunk]:
+        """
+        Option C: iterative multi-hop retrieval.
+
+        hops: number of retrieval rounds (default 2)
+        llm_fn: optional callable(query, context) -> str that returns a refined sub-query.
+                If None, uses simple entity extraction to build sub-queries.
+
+        Returns deduplicated results from all hops, ranked by score.
+        """
+        all_results = {}
+        current_query = query
+
+        for hop in range(hops):
+            results = self.query_with_parents(current_query, top_k=top_k, **kwargs)
+
+            for r in results:
+                key = f"{r.source}:{r.line_start}"
+                if key not in all_results or r.score > all_results[key].score:
+                    all_results[key] = r
+
+            if hop < hops - 1:
+                # Build next sub-query
+                if llm_fn:
+                    context = "\n".join(r.text for r in results[:3])
+                    current_query = llm_fn(query, context)
+                else:
+                    # Fallback: extract nouns/entities from top result and append to query
+                    if results:
+                        words = [w for w in results[0].text.split()
+                                 if len(w) > 5 and w[0].isupper() and w not in query.split()]
+                        if words:
+                            current_query = query + " " + " ".join(words[:3])
+
+        ranked = sorted(all_results.values(), key=lambda r: r.score, reverse=True)
+        return ranked[:top_k]
+
+    def format_with_parents(self, query: str, top_k: int = 3, multihop: bool = False,
+                             llm_fn=None) -> str:
+        """
+        Format results for injection into model context.
+        Includes full parent document when it differs from the chunk.
+        """
+        if multihop:
+            results = self.query_multihop(query, top_k=top_k, llm_fn=llm_fn)
+        else:
+            results = self.query_with_parents(query, top_k=top_k)
+
+        if not results:
+            return f"[SemanticMemory: no relevant context found for '{query}']"
+
+        parts = [f"[SemanticMemory: {len(results)} results for '{query}' "
+                 f"({'multi-hop' if multihop else 'single-hop'})]\n"]
+
+        for i, r in enumerate(results, 1):
+            source = Path(r.source).name
+            parts.append(f"--- [{i}] {source} (score: {r.score}) ---")
+            if r.parent_text and r.parent_text != r.text:
+                parts.append(r.parent_text)  # full document
+            else:
+                parts.append(r.text)
+            parts.append("")
+
+        return '\n'.join(parts)
