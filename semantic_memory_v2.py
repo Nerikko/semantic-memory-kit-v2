@@ -268,3 +268,93 @@ class SemanticMemoryWithRerank(SemanticMemory):
 
         reranked = sorted(candidates, key=lambda c: c.score, reverse=True)
         return reranked[:top_k]
+
+
+# ---------------------------------------------------------------------------
+# Step 3: MMR diversification + metadata filtering
+# ---------------------------------------------------------------------------
+
+def _mmr(query_emb: np.ndarray, candidate_embs: np.ndarray,
+         candidates: List[MemoryChunk], top_k: int, lambda_param: float = 0.5) -> List[MemoryChunk]:
+    """
+    Maximal Marginal Relevance — balances relevance vs diversity.
+    lambda_param: 1.0 = pure relevance, 0.0 = pure diversity.
+    """
+    if len(candidates) <= top_k:
+        return candidates
+
+    # Relevance scores (cosine vs query)
+    q_norm = query_emb / (np.linalg.norm(query_emb) + 1e-9)
+    emb_norms = candidate_embs / (np.linalg.norm(candidate_embs, axis=1, keepdims=True) + 1e-9)
+    relevance = emb_norms @ q_norm
+
+    selected_idx = []
+    remaining_idx = list(range(len(candidates)))
+
+    for _ in range(top_k):
+        if not remaining_idx:
+            break
+        if not selected_idx:
+            # First pick: highest relevance
+            best = max(remaining_idx, key=lambda i: relevance[i])
+        else:
+            # MMR: maximize lambda*relevance - (1-lambda)*max_sim_to_selected
+            sel_embs = candidate_embs[selected_idx]
+            sel_norms = sel_embs / (np.linalg.norm(sel_embs, axis=1, keepdims=True) + 1e-9)
+            scores = []
+            for i in remaining_idx:
+                sim_to_selected = float(np.max(sel_norms @ emb_norms[i]))
+                mmr_score = lambda_param * relevance[i] - (1 - lambda_param) * sim_to_selected
+                scores.append((i, mmr_score))
+            best = max(scores, key=lambda x: x[1])[0]
+        selected_idx.append(best)
+        remaining_idx.remove(best)
+
+    return [candidates[i] for i in selected_idx]
+
+
+class SemanticMemoryFull(SemanticMemoryWithRerank):
+    """Full-featured semantic memory: hybrid BM25+embeddings, reranking, MMR, metadata filtering."""
+
+    def query(self, query: str, top_k: int = 5, min_score: float = 0.0,
+              alpha: float = None, rerank: bool = True,
+              mmr: bool = False, mmr_lambda: float = 0.5,
+              source_filter: str = None) -> List[MemoryChunk]:
+        """
+        source_filter: only return chunks from files matching this substring (e.g. "memory/")
+        mmr: apply Maximal Marginal Relevance for diverse results
+        mmr_lambda: 1.0 = pure relevance, 0.0 = pure diversity (default 0.5)
+        """
+        # Fetch a larger candidate pool for filtering/MMR
+        fetch_n = self.rerank_top_n * 2 if (mmr or source_filter) else self.rerank_top_n
+
+        # Get hybrid candidates (skip reranking for now, do it after filtering)
+        candidates = SemanticMemory.query(
+            self, query,
+            top_k=fetch_n,
+            min_score=min_score,
+            alpha=alpha,
+        )
+
+        # Metadata filter
+        if source_filter:
+            candidates = [c for c in candidates if source_filter in c.source]
+
+        # Rerank
+        if rerank and len(candidates) > 1:
+            pairs = [(query, c.text) for c in candidates]
+            rs = self.reranker.predict(pairs)
+            for chunk, score in zip(candidates, rs):
+                chunk.score = round(float(score), 4)
+            candidates = sorted(candidates, key=lambda c: c.score, reverse=True)
+
+        # MMR diversification
+        if mmr and len(candidates) > top_k:
+            indices = [self._chunks.index(c) if c in self._chunks else 0 for c in candidates]
+            candidate_embs = self._embeddings[indices] if self._embeddings is not None else None
+            if candidate_embs is not None:
+                q_emb = self.model.encode([query])[0]
+                candidates = _mmr(q_emb, candidate_embs, candidates, top_k, mmr_lambda)
+                return candidates
+
+        return candidates[:top_k]
