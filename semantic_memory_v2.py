@@ -220,3 +220,51 @@ if __name__ == "__main__":
     else:
         query = ' '.join(sys.argv[2:])
         print(mem.query_and_format(query, top_k=5))
+
+
+# ---------------------------------------------------------------------------
+# Step 2: Cross-encoder reranking
+# ---------------------------------------------------------------------------
+from sentence_transformers import CrossEncoder as _CrossEncoder
+
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+class SemanticMemoryWithRerank(SemanticMemory):
+    """Extends SemanticMemory with cross-encoder reranking for higher precision."""
+
+    def __init__(self, *args, rerank_top_n: int = 20, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._reranker = None
+        self.rerank_top_n = rerank_top_n  # fetch this many candidates, rerank, return top_k
+
+    @property
+    def reranker(self):
+        if self._reranker is None:
+            print("Loading reranker model (first run only)...")
+            self._reranker = _CrossEncoder(RERANK_MODEL)
+        return self._reranker
+
+    def query(self, query: str, top_k: int = 5, min_score: float = 0.0,
+              alpha: float = None, rerank: bool = True) -> List[MemoryChunk]:
+        """
+        rerank=True (default): fetch rerank_top_n candidates via hybrid, rerank with cross-encoder.
+        rerank=False: standard hybrid retrieval only (faster).
+        """
+        candidates = super().query(
+            query,
+            top_k=self.rerank_top_n if rerank else top_k,
+            min_score=min_score,
+            alpha=alpha,
+        )
+        if not rerank or len(candidates) <= 1:
+            return candidates[:top_k]
+
+        pairs = [(query, c.text) for c in candidates]
+        rerank_scores = self.reranker.predict(pairs)
+
+        for chunk, rs in zip(candidates, rerank_scores):
+            chunk.score = round(float(rs), 4)
+
+        reranked = sorted(candidates, key=lambda c: c.score, reverse=True)
+        return reranked[:top_k]
