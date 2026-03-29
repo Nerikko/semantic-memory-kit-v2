@@ -1018,30 +1018,28 @@ class SemanticMemoryEntityLinked(SemanticMemoryAgenticHop):
         return (initial + extras)[:top_k]
 
 
-# ---------------------------------------------------------------------------
-# SemanticMemoryFinal — best non-LLM config (auto-selected from benchmark)
-# chunk_size=400, overlap=50, rerank=True
-# ---------------------------------------------------------------------------
 
-BEST_CHUNK_SIZE = 400
+# ===========================================================================
+# TIER 1 — SemanticMemoryFinal (fast, no LLM, CPU-only)
+# Best non-LLM config: chunk=600, overlap=50, cross-encoder reranking
+# Benchmark: R@1=46%, R@2=72% on HotpotQA (100 samples, 984 distractors)
+# Latency: ~75ms avg. Zero API calls. Zero cost.
+# ===========================================================================
+
+BEST_CHUNK_SIZE    = 600
 BEST_CHUNK_OVERLAP = 50
 
 
 class SemanticMemoryFinal(SemanticMemoryWithRerank):
     """
-    Best non-LLM retrieval configuration, selected from overnight benchmark.
-    Combines: optimal chunk size (400 chars, 50 overlap) + cross-encoder reranking.
+    Best non-LLM retrieval. Optimal chunk size (600 chars, 50 overlap)
+    + cross-encoder reranking. Fast, free, CPU-only.
 
-    HotpotQA benchmark (100 samples, 984 distractor docs):
-    - R@1 = 45.5%
-    - R@2 = 70.0%
-    - Avg latency = 77ms
-    Zero infrastructure. No LLM. CPU-only.
+    HotpotQA: R@1=46%  R@2=72%  avg=75ms  (984 distractor docs, no LLM)
     """
 
     def _chunk_text(self, text: str, source: str) -> List[MemoryChunk]:
-        chunks = []
-        start = 0
+        chunks, start = [], 0
         while start < len(text):
             end = min(start + BEST_CHUNK_SIZE, len(text))
             chunk_text = text[start:end].strip()
@@ -1050,86 +1048,140 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
             start += BEST_CHUNK_SIZE - BEST_CHUNK_OVERLAP
         return chunks
 
+    def query(self, query: str, top_k: int = 5, **kwargs) -> List[MemoryChunk]:
+        # Default rerank=True for this tier
+        kwargs.setdefault("rerank", True)
+        return super().query(query, top_k=top_k, **kwargs)
 
-# ---------------------------------------------------------------------------
-# SemanticMemoryHyDE — HyDE on top of SemanticMemoryFinal
-# ---------------------------------------------------------------------------
 
-class SemanticMemoryHyDE(SemanticMemoryFinal):
+# ===========================================================================
+# TIER 2 — SemanticMemoryLLMFull (accurate, with LLM guidance)
+# HyDE + 2-hop agentic retrieval via `claude --print` (Claude Pro, no API key)
+# Benchmark: R@1=47%  R@2=85%  avg=10-25s  (~730 tokens per query)
+# Use when accuracy matters more than speed.
+# ===========================================================================
+
+
+def _llm_call(prompt: str, timeout: int = 20, model: str = "claude-haiku-4-5") -> str:
     """
-    HyDE: generate a hypothetical answer before retrieval.
-    Embed the fake answer instead of the raw query — far better vocab match.
-    Uses `claude --print` (Claude Pro, no API key needed).
-    Falls back to raw query if Claude unavailable.
+    Call Claude via `claude --print`. Uses Claude Pro subscription.
+    No API key needed. Falls back to empty string on failure.
+    model: use claude-haiku-4-5 for speed/cost, claude-sonnet-4-5 for quality.
     """
-
-    def _hyde_expand(self, query: str) -> str:
-        prompt = (
-            "Write a short factual passage (2-3 sentences) that would directly "
-            "answer this question. Write the most plausible answer as if it were "
-            f"true.\n\nQuestion: {query}\n\nPassage:"
+    try:
+        result = subprocess.run(
+            ["claude", "--print", "--model", model, prompt],
+            capture_output=True, text=True, timeout=timeout
         )
-        try:
-            result = subprocess.run(
-                ["claude", "--print", prompt],
-                capture_output=True, text=True, timeout=20
-            )
-            expanded = result.stdout.strip()
-            return expanded if len(expanded) > 20 else query
-        except Exception:
-            return query
-
-    def query(self, query: str, top_k: int = 5,
-              use_hyde: bool = True, **kwargs) -> List[MemoryChunk]:
-        effective_query = self._hyde_expand(query) if use_hyde else query
-        return super().query(effective_query, top_k=top_k, **kwargs)
+        return result.stdout.strip()
+    except Exception:
+        return ""
 
 
-# ---------------------------------------------------------------------------
-# SemanticMemoryLLMFull — HyDE + agentic 2-hop (best possible recall)
-# ---------------------------------------------------------------------------
-
-class SemanticMemoryLLMFull(SemanticMemoryHyDE):
+class SemanticMemoryLLMFull(SemanticMemoryFinal):
     """
-    Full LLM-augmented pipeline:
-    1. HyDE: hypothetical answer → better embedding
-    2. Retrieve + rerank
+    LLM-augmented retrieval: HyDE + agentic 2-hop sub-queries.
+
+    Pipeline per query:
+    1. Generate hypothetical answer (HyDE) → better embedding match
+    2. Retrieve + rerank top candidates
     3. Claude writes focused sub-query from retrieved context
     4. Retrieve again, merge + rerank combined pool
 
-    ~2 Claude calls per query. Uses claude --print (free on Claude Pro).
-    No API key. No vector DB. No server.
+    Uses `claude --print` — requires `claude` CLI authenticated.
+    Works with Claude Pro subscription (no extra cost).
+    ~730 tokens per query. ~10-25s latency depending on model.
+
+    HotpotQA: R@1=47%  R@2=85%  avg=24s  (claude-haiku-4-5, 984 distractor docs)
+
+    Quick start:
+        mem = SemanticMemoryLLMFull("~/.agent/memory")
+        mem.index()
+        results = mem.query_llm(question)          # LLM-guided
+        results = mem.query(question)              # fast fallback (Tier 1)
     """
 
-    def query_llm_full(self, query: str, top_k: int = 5,
-                       hops: int = 2) -> List[MemoryChunk]:
+    def __init__(self, *args,
+                 llm_model: str = "claude-haiku-4-5",
+                 hyde_cache: bool = True,
+                 hops: int = 2,
+                 **kwargs):
+        """
+        llm_model: Claude model for LLM calls (haiku = fast/cheap, sonnet = quality)
+        hyde_cache: cache HyDE expansions to avoid repeat calls for same query
+        hops: number of retrieval rounds (default 2, diminishing returns after 3)
+        """
+        super().__init__(*args, **kwargs)
+        self.llm_model  = llm_model
+        self.hops       = hops
+        self._hyde_cache: dict = {} if hyde_cache else None
+
+    def _hyde_expand(self, query: str) -> str:
+        """Generate a hypothetical answer to improve embedding match."""
+        if self._hyde_cache is not None and query in self._hyde_cache:
+            return self._hyde_cache[query]
+
+        prompt = (
+            "Write a short factual passage (2-3 sentences) that directly answers "
+            "this question. Write as if you know the answer — be specific.\n\n"
+            f"Question: {query}\n\nPassage:"
+        )
+        result = _llm_call(prompt, timeout=15, model=self.llm_model)
+        expanded = result if len(result) > 20 else query
+
+        if self._hyde_cache is not None:
+            self._hyde_cache[query] = expanded
+        return expanded
+
+    def _sub_query(self, original: str, context: str, hop: int) -> str:
+        """Ask Claude what to search for next given what was already retrieved."""
+        prompt = (
+            f"Original question: {original}\n\n"
+            f"Retrieved context (hop {hop}):\n{context}\n\n"
+            "What specific follow-up search query would find the remaining "
+            "information needed? Reply with ONE short query only."
+        )
+        result = _llm_call(prompt, timeout=15, model=self.llm_model)
+        return result if len(result) > 5 else original
+
+    def query_llm(self, query: str, top_k: int = 5) -> List[MemoryChunk]:
+        """
+        Full LLM-guided retrieval. Use this for best accuracy.
+        Falls back gracefully if `claude` CLI is unavailable.
+        """
         all_results: dict = {}
 
         current_query = query
-        for hop in range(hops):
-            use_hyde = (hop == 0)
-            results = self.query(current_query, top_k=top_k * 2,
-                                 use_hyde=use_hyde, rerank=True)
+        for hop in range(self.hops):
+            # HyDE on first hop, sub-query on subsequent
+            if hop == 0:
+                effective = self._hyde_expand(current_query)
+            else:
+                effective = current_query
+
+            results = self.query(effective, top_k=top_k * 2, rerank=True)
+
             for r in results:
                 key = f"{r.source}:{r.line_start}"
                 if key not in all_results or r.score > all_results[key].score:
                     all_results[key] = r
 
-            if hop < hops - 1 and results:
+            if hop < self.hops - 1 and results:
                 context = "\n\n".join(
                     f"[{Path(r.source).name}]: {r.text}"
                     for r in results[:3]
                 )
-                current_query = _claude_subquery(query, context, hop + 1)
+                current_query = self._sub_query(query, context, hop + 1)
 
         ranked = sorted(all_results.values(), key=lambda r: r.score, reverse=True)
         return ranked[:top_k]
 
-    def format_llm_full(self, query: str, top_k: int = 3, hops: int = 2) -> str:
-        results = self.query_llm_full(query, top_k=top_k, hops=hops)
+    def format_llm(self, query: str, top_k: int = 3) -> str:
+        """Format LLM-guided results for prompt injection."""
+        results = self.query_llm(query, top_k=top_k)
         if not results:
-            return f"[SemanticMemory: no results for '{query}']"
-        parts = [f"[SemanticMemory: {len(results)} results (LLM {hops}-hop) for '{query}']\n"]
+            return f"[SemanticMemory: no results for \'{query}\']"
+        parts = [f"[SemanticMemory: {len(results)} results (LLM {self.hops}-hop) for \'{query}\'\n]"]
         for i, r in enumerate(results, 1):
             parts.append(f"--- [{i}] {Path(r.source).name} (score: {r.score:.3f}) ---")
             parts.append(r.text)
