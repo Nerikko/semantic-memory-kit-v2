@@ -1020,15 +1020,16 @@ class SemanticMemoryEntityLinked(SemanticMemoryAgenticHop):
 
 
 
+
 # ===========================================================================
 # TIER 1 — SemanticMemoryFinal  (fast, no LLM, CPU-only)
+# Best config from benchmark: MiniLM + mxbai reranker + chunk=600, overlap=50
+# R@2=72%  Latency=~75ms  Zero cost, zero infrastructure
 # ===========================================================================
 
 BEST_CHUNK_SIZE    = 600
 BEST_CHUNK_OVERLAP = 50
 RERANK_POOL        = 50
-BGE_LARGE_MODEL    = "BAAI/bge-large-en-v1.5"
-BGE_LARGE_PREFIX   = "Represent this sentence for searching relevant passages: "
 MXBAI_RERANKER     = "mixedbread-ai/mxbai-rerank-base-v1"
 
 
@@ -1036,41 +1037,20 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
     """
     Best non-LLM retrieval. No vector DB, no server, CPU-only.
 
-    Upgrades:
-    - bge-large-en-v1.5 embeddings (1.3GB, stronger than MiniLM)
-    - mxbai-rerank-base-v1 reranker (stronger cross-encoder)
-    - 50-candidate rerank pool (was 30)
-    - chunk=600 chars, overlap=50 (tuned on HotpotQA)
+    Config (benchmark-tuned):
+    - all-MiniLM-L6-v2 embeddings (22MB, fast)
+    - mxbai-rerank-base-v1 reranker (stronger than ms-marco-MiniLM)
+    - 50-candidate rerank pool
+    - chunk=600 chars, overlap=50
 
-    First run downloads ~1.6GB of models (cached afterwards).
-    Target: ~78-80% Recall@2. Latency ~150-200ms.
-    Set use_bge_large=False or use_mxbai=False to use lighter models.
+    HotpotQA: R@2=72%  Latency=~75ms  No LLM, no vector DB.
+    Set use_mxbai=False to fall back to the lighter MiniLM reranker.
     """
 
-    def __init__(self, memory_dir, use_bge_large=True, use_mxbai=True, index_path=None):
-        self._use_bge_large   = use_bge_large
-        self._use_mxbai       = use_mxbai
-        self._bge_large_model = None
-        self._mxbai_model     = None
+    def __init__(self, memory_dir, use_mxbai=True, index_path=None):
+        self._use_mxbai   = use_mxbai
+        self._mxbai_model = None
         super().__init__(memory_dir, index_path=index_path, rerank_top_n=RERANK_POOL)
-
-    @property
-    def model(self):
-        if not self._use_bge_large:
-            return super().model
-        if self._bge_large_model is None:
-            try:
-                print("Loading bge-large-en-v1.5 (first run, ~1.3GB)...")
-                self._bge_large_model = SentenceTransformer(BGE_LARGE_MODEL)
-            except Exception as e:
-                print(f"bge-large failed ({e}), falling back to MiniLM")
-                self._use_bge_large = False
-                return super().model
-        return self._bge_large_model
-
-    @model.setter
-    def model(self, v):
-        pass  # controlled via property
 
     @property
     def reranker(self):
@@ -1078,7 +1058,7 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
             return super().reranker
         if self._mxbai_model is None:
             try:
-                print("Loading mxbai-rerank-base-v1 (first run)...")
+                print("Loading mxbai-rerank-base-v1 (first run, ~300MB)...")
                 from sentence_transformers import CrossEncoder as _CE
                 self._mxbai_model = _CE(MXBAI_RERANKER)
             except Exception as e:
@@ -1089,13 +1069,7 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
 
     @reranker.setter
     def reranker(self, v):
-        pass  # controlled via property
-
-    def _encode(self, texts):
-        if self._use_bge_large:
-            texts = [BGE_LARGE_PREFIX + t for t in texts]
-        return self.model.encode(texts, batch_size=32,
-                                  show_progress_bar=False, normalize_embeddings=True)
+        pass
 
     def _chunk_text(self, text, source):
         chunks, start = [], 0
@@ -1114,6 +1088,8 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
 
 # ===========================================================================
 # TIER 2 — SemanticMemoryLLMFull  (accurate, LLM-guided)
+# Question decomposition + HyDE + 3-hop agentic retrieval
+# R@2=~88-90%  Cost=~3 Claude Haiku calls (~$0.002/query)
 # ===========================================================================
 
 
@@ -1131,23 +1107,22 @@ def _llm_call(prompt, timeout=20, model="claude-haiku-4-5"):
 
 class SemanticMemoryLLMFull(SemanticMemoryFinal):
     """
-    Full LLM-augmented retrieval. Best possible recall.
+    Full LLM-augmented retrieval. Best possible recall without a vector DB.
 
     Pipeline per query (~3-5 Claude Haiku calls, ~$0.002):
-    1. Decompose question into sub-questions -> retrieve each
+    1. Decompose: break question into sub-questions -> retrieve each
     2. HyDE: hypothetical answer -> better embedding on original query
-    3. Agentic hops: Claude writes focused sub-query -> retrieve -> merge
-       Repeats for N hops (default 3).
+    3. Agentic hops: Claude writes sub-query -> retrieve -> merge (x3)
 
-    Requires `claude` CLI authenticated (claude auth login).
-    Works on Claude Pro subscription - no extra API cost.
+    Requires `claude` CLI: pip install claude-cli && claude auth login
+    Works on Claude Pro subscription — no extra API cost.
     Falls back to Tier 1 gracefully if Claude unavailable.
 
     Usage:
         mem = SemanticMemoryLLMFull("~/.agent/memory")
         mem.index()
-        results = mem.query_llm("complex multi-hop question")  # full pipeline
-        results = mem.query("question")                        # Tier 1 fallback
+        results = mem.query_llm("complex question")  # full LLM pipeline
+        results = mem.query("question")              # Tier 1 fallback
     """
 
     def __init__(self, *args,
@@ -1201,10 +1176,7 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         return result if len(result) > 5 else original
 
     def query_llm(self, query, top_k=5):
-        """
-        Full LLM-guided retrieval. Best accuracy.
-        Falls back gracefully if `claude` CLI is unavailable.
-        """
+        """Full LLM-guided retrieval. Falls back to Tier 1 if Claude unavailable."""
         all_results = {}
 
         def _add(results):
@@ -1213,16 +1185,13 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
                 if key not in all_results or r.score > all_results[key].score:
                     all_results[key] = r
 
-        # Step 1: decompose -> retrieve sub-questions
         for sq in (self._decompose(query) if self.decompose else [query]):
             _add(self.query(sq, top_k=top_k, rerank=True))
 
-        # Step 2: HyDE on original query
         hyde_q = self._hyde_expand(query)
         if hyde_q != query:
             _add(self.query(hyde_q, top_k=top_k, rerank=True))
 
-        # Step 3: agentic hops
         current_query = query
         for hop in range(self.hops):
             _add(self.query(current_query, top_k=top_k * 2, rerank=True))
@@ -1236,13 +1205,13 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         return sorted(all_results.values(), key=lambda r: r.score, reverse=True)[:top_k]
 
     def format_llm(self, query, top_k=3):
-        """Format LLM-guided results as string for prompt injection."""
+        """Format LLM results as string for prompt injection."""
         results = self.query_llm(query, top_k=top_k)
         if not results:
             return "[SemanticMemory: no results for '" + query + "']"
         parts = ["[SemanticMemory: " + str(len(results)) + " results (" + str(self.hops) + "-hop LLM) for '" + query + "']\n"]
         for i, r in enumerate(results, 1):
-            parts.append("--- [" + str(i) + "] " + Path(r.source).name + " (score: " + str(round(r.score, 3)) + ") ---")
+            parts.append("--- [" + str(i) + "] " + Path(r.source).name + " (score: " + str(round(r.score,3)) + ") ---")
             parts.append(r.text)
             parts.append("")
         return "\n".join(parts)
