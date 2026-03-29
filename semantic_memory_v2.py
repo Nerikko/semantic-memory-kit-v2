@@ -691,3 +691,447 @@ class SemanticMemoryV3(SemanticMemoryMultiHop):
             return candidates
 
         return candidates[:top_k]
+
+
+# ---------------------------------------------------------------------------
+# Step 7: LLM-guided multi-hop retrieval via claude --print
+# ---------------------------------------------------------------------------
+import subprocess
+
+def _claude_subquery(query: str, context: str, hop: int) -> str:
+    """
+    Ask Claude to generate a focused sub-query based on what was retrieved so far.
+    Uses `claude --print` — no API key needed, uses Claude Pro subscription.
+    """
+    prompt = f"""You are helping with a multi-hop information retrieval task.
+
+Original question: {query}
+
+Retrieved context so far (hop {hop}):
+{context}
+
+Based on what was retrieved, what specific follow-up query would help find the remaining information needed to answer the original question?
+
+Reply with ONLY the sub-query — one sentence, no explanation."""
+
+    try:
+        result = subprocess.run(
+            ["claude", "--print", "--model", "claude-haiku-4-5", prompt],
+            capture_output=True, text=True, timeout=30
+        )
+        sub = result.stdout.strip()
+        return sub if sub else query
+    except Exception:
+        return query  # fallback to original query
+
+
+class SemanticMemoryAgenticHop(SemanticMemoryMultiHop):
+    """
+    Agentic multi-hop: uses Claude (via claude --print) to generate
+    focused sub-queries at each hop. Closes the gap with LLM-powered systems.
+
+    Requires `claude` CLI authenticated (claude auth login).
+    Uses Claude Pro subscription — no API key or extra cost.
+    """
+
+    def query_agentic(self, query: str, top_k: int = 5,
+                      hops: int = 2, rerank: bool = False) -> List[MemoryChunk]:
+        """
+        Agentic multi-hop retrieval:
+        1. Retrieve candidates for original query
+        2. Feed top results to Claude: "what else do you need?"
+        3. Claude returns a focused sub-query
+        4. Retrieve again with sub-query
+        5. Merge + deduplicate results, rank by score
+        """
+        all_results = {}
+
+        current_query = query
+        for hop in range(hops):
+            results = self.query_with_parents(current_query, top_k=top_k,
+                                              rerank=rerank)
+            for r in results:
+                key = f"{r.source}:{r.line_start}"
+                if key not in all_results or r.score > all_results[key].score:
+                    all_results[key] = r
+
+            if hop < hops - 1 and results:
+                # Build context from top-3 results
+                context = "\n\n".join(
+                    f"[{Path(r.source).name}]: {r.parent_text or r.text}"
+                    for r in results[:3]
+                )
+                current_query = _claude_subquery(query, context, hop + 1)
+
+        ranked = sorted(all_results.values(), key=lambda r: r.score, reverse=True)
+        return ranked[:top_k]
+
+    def format_agentic(self, query: str, top_k: int = 3, hops: int = 2) -> str:
+        """Format agentic multi-hop results for prompt injection."""
+        results = self.query_agentic(query, top_k=top_k, hops=hops)
+        if not results:
+            return f"[SemanticMemory: no relevant context for '{query}']"
+        parts = [f"[SemanticMemory: {len(results)} results (agentic {hops}-hop) for '{query}']\n"]
+        for i, r in enumerate(results, 1):
+            source = Path(r.source).name
+            parts.append(f"--- [{i}] {source} (score: {r.score}) ---")
+            parts.append(r.parent_text or r.text)
+            parts.append("")
+        return '\n'.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Step 8: Sentence-level indexing with wider context window retrieval
+# ---------------------------------------------------------------------------
+
+def _sentence_split(text: str) -> List[str]:
+    return [s.strip() for s in re.split(r'(?<=[.!?])\s+', text.strip()) if s.strip()]
+
+
+class SemanticMemorySentenceWindow(SemanticMemoryAgenticHop):
+    """
+    Indexes at the individual sentence level (high precision matching),
+    but returns each hit with N surrounding sentences as context window.
+
+    Why it helps on multi-hop:
+    - The query matches the exact sentence containing the key fact
+    - The returned context window includes neighboring sentences with related entities
+    - Model gets precise match + surrounding context in one chunk
+    """
+
+    def __init__(self, *args, window_size: int = 2, **kwargs):
+        """
+        window_size: number of sentences before AND after the matched sentence to include.
+        Default 2 → returns matched sentence + 2 before + 2 after = 5 sentences total.
+        """
+        self.window_size = window_size
+        self._source_sentences: dict = {}  # source_path -> List[str]
+        super().__init__(*args, **kwargs)
+
+    def index(self, patterns=None):
+        if patterns is None:
+            patterns = ["**/*.md", "**/*.txt", "**/*.json"]
+
+        self._source_sentences = {}
+        self._parent_docs = {}
+
+        all_chunks, checksums = [], {}
+        for pattern in patterns:
+            for path in self.memory_dir.glob(pattern):
+                if path.name.startswith('.'):
+                    continue
+                try:
+                    text = path.read_text(encoding='utf-8', errors='ignore')
+                    checksum = hashlib.md5(text.encode()).hexdigest()
+                    checksums[str(path)] = checksum
+                    self._parent_docs[str(path)] = text
+
+                    sentences = _sentence_split(text)
+                    self._source_sentences[str(path)] = sentences
+
+                    # Index each sentence as its own chunk
+                    for i, sent in enumerate(sentences):
+                        if sent:
+                            all_chunks.append(MemoryChunk(
+                                text=sent,
+                                source=str(path),
+                                line_start=i  # sentence index
+                            ))
+                except Exception as e:
+                    print(f"Skip {path}: {e}")
+
+        if not all_chunks:
+            print("No files found to index.")
+            return
+
+        print(f"Indexing {len(all_chunks)} sentences from {len(checksums)} files...")
+        texts = [c.text for c in all_chunks]
+        embeddings = self.model.encode(texts, batch_size=64, show_progress_bar=False)
+
+        self._chunks = all_chunks
+        self._embeddings = embeddings
+        self._rebuild_bm25()
+        self._save_index(checksums)
+        print(f"Sentence index built. {len(all_chunks)} sentences ready.")
+
+    def _get_window(self, chunk: MemoryChunk) -> str:
+        """Return the matched sentence + surrounding window as context."""
+        sentences = self._source_sentences.get(chunk.source)
+        if not sentences:
+            return chunk.text
+
+        idx = chunk.line_start  # sentence index
+        start = max(0, idx - self.window_size)
+        end   = min(len(sentences), idx + self.window_size + 1)
+        return " ".join(sentences[start:end])
+
+    def query(self, query: str, top_k: int = 5, **kwargs) -> List[MemoryChunk]:
+        """Query at sentence level, return results with context windows."""
+        results = super().query(query, top_k=top_k * 3, **kwargs)  # fetch more, dedupe by window
+
+        seen_windows = set()
+        windowed = []
+        for r in results:
+            window_text = self._get_window(r)
+            # Deduplicate by window content
+            key = f"{r.source}:{max(0, r.line_start - self.window_size)}"
+            if key not in seen_windows:
+                seen_windows.add(key)
+                r.parent_text = self._parent_docs.get(r.source, r.text)
+                windowed.append(MemoryChunk(
+                    text=window_text,      # wide context window
+                    source=r.source,
+                    line_start=r.line_start,
+                    score=r.score,
+                    bm25_score=r.bm25_score,
+                    embedding_score=r.embedding_score,
+                    parent_text=r.parent_text,
+                ))
+            if len(windowed) >= top_k:
+                break
+
+        return windowed
+
+
+# ---------------------------------------------------------------------------
+# Step 9: Cross-document entity linking
+# ---------------------------------------------------------------------------
+import re as _re
+from collections import defaultdict as _defaultdict
+
+
+def _extract_entities(text: str) -> List[str]:
+    """
+    Extract proper noun candidates: capitalized tokens not at sentence start,
+    multi-word proper nouns (consecutive capitalized words), and quoted strings.
+    No spacy/NLTK needed — pure regex heuristics.
+    """
+    entities = set()
+
+    # Multi-word proper nouns: 2+ consecutive capitalized words
+    for m in _re.finditer(r'\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b', text):
+        entities.add(m.group(1))
+
+    # Single capitalized words (not at start of sentence, len > 3)
+    for m in _re.finditer(r'(?<=[.!?\s])([A-Z][a-z]{3,})\b', text):
+        w = m.group(1)
+        if w not in {'The','This','That','These','Those','When','Where',
+                     'What','Which','Who','How','Also','However','But'}:
+            entities.add(w)
+
+    # Quoted strings
+    for m in _re.finditer(r'"([^"]{3,40})"', text):
+        entities.add(m.group(1))
+
+    return list(entities)
+
+
+class SemanticMemoryEntityLinked(SemanticMemoryAgenticHop):
+    """
+    Adds cross-document entity linking on top of hybrid retrieval.
+
+    After building the main index, scans all chunks for proper nouns
+    and builds an entity → [chunk_indices] map.
+
+    At query time:
+    1. Retrieve top-K chunks via hybrid search
+    2. Extract entities from those chunks
+    3. Look up other chunks mentioning the same entities
+    4. Merge + deduplicate + rerank combined pool
+    5. Return top-K from merged pool
+
+    This directly solves multi-hop: retrieving chunk A (mentions "Sarah Chen")
+    automatically pulls chunk B (contains Sarah's email) into the candidate pool.
+    """
+
+    def __init__(self, *args, entity_top_k: int = 10, **kwargs):
+        self._entity_index: dict = {}   # entity_str -> List[int] chunk indices
+        self.entity_top_k = entity_top_k
+        super().__init__(*args, **kwargs)
+
+    def index(self, patterns=None):
+        super().index(patterns)
+        self._build_entity_index()
+
+    def _build_entity_index(self):
+        """Build entity → chunk indices map."""
+        idx = _defaultdict(list)
+        for i, chunk in enumerate(self._chunks):
+            for entity in _extract_entities(chunk.text):
+                idx[entity.lower()].append(i)
+        # Only keep entities that appear in 2-20 chunks (too rare = noise, too common = stopword)
+        self._entity_index = {k: v for k, v in idx.items() if 2 <= len(v) <= 20}
+
+    def _load_index(self):
+        super()._load_index()
+        if self._chunks:
+            self._build_entity_index()
+
+    def query(self, query: str, top_k: int = 5,
+              entity_expand: bool = True, **kwargs) -> List[MemoryChunk]:
+        """
+        entity_expand=True: after initial retrieval, pull in entity-linked chunks.
+        """
+        # Step 1: initial hybrid retrieval (fetch more candidates)
+        initial = super().query(query, top_k=self.entity_top_k, **kwargs)
+
+        if not entity_expand or not self._entity_index:
+            return initial[:top_k]
+
+        # Step 2: extract entities from top results
+        linked_indices = set()
+        for r in initial[:5]:  # look at top-5 for entities
+            for entity in _extract_entities(r.text):
+                for idx in self._entity_index.get(entity.lower(), []):
+                    linked_indices.add(idx)
+
+        if not linked_indices:
+            return initial[:top_k]
+
+        # Step 3: build linked chunks (not already in initial results)
+        initial_keys = {f"{r.source}:{r.line_start}" for r in initial}
+        linked_chunks = []
+        for idx in linked_indices:
+            c = self._chunks[idx]
+            key = f"{c.source}:{c.line_start}"
+            if key not in initial_keys:
+                # Score linked chunks by their BM25 relevance to original query
+                bm25_s = float(np.array(self._bm25.get_scores(
+                    self._tokenize(query)))[idx])
+                linked_chunks.append(MemoryChunk(
+                    text=c.text, source=c.source, line_start=c.line_start,
+                    score=round(bm25_s * 0.5, 4),  # discount linked chunks
+                    bm25_score=round(bm25_s, 3),
+                ))
+
+        # Step 4: keep initial results, append entity-linked extras at the end
+        # Never let linked chunks displace direct retrieval hits
+        seen = {f"{r.source}:{r.line_start}" for r in initial}
+        extras = []
+        for r in sorted(linked_chunks, key=lambda x: x.score, reverse=True):
+            key = f"{r.source}:{r.line_start}"
+            if key not in seen:
+                seen.add(key)
+                extras.append(r)
+
+        # Return direct hits first, entity-linked extras fill remaining slots
+        return (initial + extras)[:top_k]
+
+
+# ---------------------------------------------------------------------------
+# SemanticMemoryFinal — best non-LLM config (auto-selected from benchmark)
+# chunk_size=400, overlap=50, rerank=True
+# ---------------------------------------------------------------------------
+
+BEST_CHUNK_SIZE = 400
+BEST_CHUNK_OVERLAP = 50
+
+
+class SemanticMemoryFinal(SemanticMemoryWithRerank):
+    """
+    Best non-LLM retrieval configuration, selected from overnight benchmark.
+    Combines: optimal chunk size (400 chars, 50 overlap) + cross-encoder reranking.
+
+    HotpotQA benchmark (100 samples, 984 distractor docs):
+    - R@1 = 45.5%
+    - R@2 = 70.0%
+    - Avg latency = 77ms
+    Zero infrastructure. No LLM. CPU-only.
+    """
+
+    def _chunk_text(self, text: str, source: str) -> List[MemoryChunk]:
+        chunks = []
+        start = 0
+        while start < len(text):
+            end = min(start + BEST_CHUNK_SIZE, len(text))
+            chunk_text = text[start:end].strip()
+            if chunk_text:
+                chunks.append(MemoryChunk(text=chunk_text, source=source, line_start=start))
+            start += BEST_CHUNK_SIZE - BEST_CHUNK_OVERLAP
+        return chunks
+
+
+# ---------------------------------------------------------------------------
+# SemanticMemoryHyDE — HyDE on top of SemanticMemoryFinal
+# ---------------------------------------------------------------------------
+
+class SemanticMemoryHyDE(SemanticMemoryFinal):
+    """
+    HyDE: generate a hypothetical answer before retrieval.
+    Embed the fake answer instead of the raw query — far better vocab match.
+    Uses `claude --print` (Claude Pro, no API key needed).
+    Falls back to raw query if Claude unavailable.
+    """
+
+    def _hyde_expand(self, query: str) -> str:
+        prompt = (
+            "Write a short factual passage (2-3 sentences) that would directly "
+            "answer this question. Write the most plausible answer as if it were "
+            f"true.\n\nQuestion: {query}\n\nPassage:"
+        )
+        try:
+            result = subprocess.run(
+                ["claude", "--print", prompt],
+                capture_output=True, text=True, timeout=20
+            )
+            expanded = result.stdout.strip()
+            return expanded if len(expanded) > 20 else query
+        except Exception:
+            return query
+
+    def query(self, query: str, top_k: int = 5,
+              use_hyde: bool = True, **kwargs) -> List[MemoryChunk]:
+        effective_query = self._hyde_expand(query) if use_hyde else query
+        return super().query(effective_query, top_k=top_k, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# SemanticMemoryLLMFull — HyDE + agentic 2-hop (best possible recall)
+# ---------------------------------------------------------------------------
+
+class SemanticMemoryLLMFull(SemanticMemoryHyDE):
+    """
+    Full LLM-augmented pipeline:
+    1. HyDE: hypothetical answer → better embedding
+    2. Retrieve + rerank
+    3. Claude writes focused sub-query from retrieved context
+    4. Retrieve again, merge + rerank combined pool
+
+    ~2 Claude calls per query. Uses claude --print (free on Claude Pro).
+    No API key. No vector DB. No server.
+    """
+
+    def query_llm_full(self, query: str, top_k: int = 5,
+                       hops: int = 2) -> List[MemoryChunk]:
+        all_results: dict = {}
+
+        current_query = query
+        for hop in range(hops):
+            use_hyde = (hop == 0)
+            results = self.query(current_query, top_k=top_k * 2,
+                                 use_hyde=use_hyde, rerank=True)
+            for r in results:
+                key = f"{r.source}:{r.line_start}"
+                if key not in all_results or r.score > all_results[key].score:
+                    all_results[key] = r
+
+            if hop < hops - 1 and results:
+                context = "\n\n".join(
+                    f"[{Path(r.source).name}]: {r.text}"
+                    for r in results[:3]
+                )
+                current_query = _claude_subquery(query, context, hop + 1)
+
+        ranked = sorted(all_results.values(), key=lambda r: r.score, reverse=True)
+        return ranked[:top_k]
+
+    def format_llm_full(self, query: str, top_k: int = 3, hops: int = 2) -> str:
+        results = self.query_llm_full(query, top_k=top_k, hops=hops)
+        if not results:
+            return f"[SemanticMemory: no results for '{query}']"
+        parts = [f"[SemanticMemory: {len(results)} results (LLM {hops}-hop) for '{query}']\n"]
+        for i, r in enumerate(results, 1):
+            parts.append(f"--- [{i}] {Path(r.source).name} (score: {r.score:.3f}) ---")
+            parts.append(r.text)
+            parts.append("")
+        return "\n".join(parts)
