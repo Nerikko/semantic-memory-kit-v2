@@ -1064,14 +1064,12 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
         return super().query(query, top_k=top_k, **kwargs)
 
 
-# ===========================================================================
-# TIER 2 — SemanticMemoryLLMFull  (accurate, LLM-guided, async-parallel)
-# Decompose + HyDE + 3-hop agentic retrieval — parallel Claude calls
-# R@2=~82%  Latency=~12-15s  Cost: ~3-5 Haiku calls (~$0.002/query)
-# ===========================================================================
 
-import asyncio as _asyncio
-import concurrent.futures as _futures
+# ===========================================================================
+# TIER 2 — SemanticMemoryLLMFull  (accurate, LLM-guided)
+# Decompose + HyDE + 3-hop agentic retrieval (sequential)
+# R@2=82-84%  Latency=~38s  Cost: ~3-5 Haiku calls (~$0.002/query)
+# ===========================================================================
 
 
 def _llm_call(prompt, timeout=20, model="claude-haiku-4-5"):
@@ -1086,33 +1084,25 @@ def _llm_call(prompt, timeout=20, model="claude-haiku-4-5"):
         return ""
 
 
-def _llm_call_parallel(prompts, timeout=20, model="claude-haiku-4-5", max_workers=4):
-    """Run multiple Claude calls in parallel via ThreadPoolExecutor."""
-    with _futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = [ex.submit(_llm_call, p, timeout, model) for p in prompts]
-        return [f.result() for f in futs]
-
-
 class SemanticMemoryLLMFull(SemanticMemoryFinal):
     """
-    Full LLM-augmented retrieval with parallel Claude calls.
+    Full LLM-augmented retrieval. Best possible recall without a vector DB.
 
-    Pipeline per query (~3-5 Haiku calls, run in parallel where possible):
-    1. Decompose + HyDE fired IN PARALLEL (2 calls at once)
-    2. Retrieve for original + all sub-questions + HyDE expansion IN PARALLEL
-    3. Agentic hops: sub-query -> retrieve -> merge (sequential, needs context)
-
-    Latency: ~12-15s (vs ~38s sequential)
-    Cost: ~$0.002/query (Claude Haiku)
-    R@2: ~82% on HotpotQA (984 distractor docs)
+    Pipeline per query (~3-5 Claude Haiku calls, ~$0.002):
+    1. Decompose: break question into sub-questions -> retrieve each
+    2. HyDE: hypothetical answer -> better embedding on original query
+    3. Agentic hops: Claude writes sub-query -> retrieve -> merge (x3)
 
     Requires `claude` CLI: pip install claude-cli && claude auth login
-    Falls back to Tier 1 if Claude unavailable.
+    Works on Claude Pro subscription — no extra API cost.
+    Falls back to Tier 1 gracefully if Claude unavailable.
+
+    HotpotQA: R@1=47%  R@2=82-84%  Latency=~38s  (984 distractor docs)
 
     Usage:
         mem = SemanticMemoryLLMFull("~/.agent/memory")
         mem.index()
-        results = mem.query_llm("complex question")  # full parallel pipeline
+        results = mem.query_llm("complex question")  # full LLM pipeline
         results = mem.query("question")              # Tier 1 fallback (~214ms)
     """
 
@@ -1121,57 +1111,50 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
                  hops=3,
                  hyde_cache=True,
                  decompose=True,
-                 max_workers=4,
                  **kwargs):
         super().__init__(*args, **kwargs)
         self.llm_model       = llm_model
         self.hops            = hops
         self.decompose       = decompose
-        self.max_workers     = max_workers
         self._hyde_cache_map = {} if hyde_cache else None
 
-    # ── LLM helpers ──────────────────────────────────────────────────────
-
-    def _decompose_prompt(self, query):
-        return (
+    def _decompose(self, query):
+        prompt = (
             "Break this question into 2-3 simple sub-questions, each targeting "
             "one specific fact. Return sub-questions only, one per line, no numbering.\n\n"
             "Question: " + query
         )
-
-    def _hyde_prompt(self, query):
-        return (
-            "Write a short factual passage (2-3 sentences) that directly answers "
-            "this question. Be specific.\n\nQuestion: " + query + "\n\nPassage:"
-        )
-
-    def _sub_query_prompt(self, original, context, hop):
-        return (
-            "Original question: " + original + "\n\n"
-            "Retrieved context (hop " + str(hop) + "):\n" + context + "\n\n"
-            "What ONE specific search query finds the remaining missing information? "
-            "Reply with the query only."
-        )
-
-    def _parse_decompose(self, result, query):
+        result = _llm_call(prompt, timeout=15, model=self.llm_model)
         if not result:
             return [query]
         lines = [l.strip() for l in result.strip().splitlines() if l.strip()]
         return lines[:3] if lines else [query]
 
-    def _parse_hyde(self, result, query):
-        expanded = result.strip() if result else ""
+    def _hyde_expand(self, query):
+        if self._hyde_cache_map is not None and query in self._hyde_cache_map:
+            return self._hyde_cache_map[query]
+        prompt = (
+            "Write a short factual passage (2-3 sentences) that directly answers "
+            "this question. Be specific.\n\nQuestion: " + query + "\n\nPassage:"
+        )
+        result = _llm_call(prompt, timeout=15, model=self.llm_model)
+        expanded = result if len(result) > 20 else query
         if self._hyde_cache_map is not None:
-            self._hyde_cache_map[query] = expanded if len(expanded) > 20 else query
-        return expanded if len(expanded) > 20 else query
+            self._hyde_cache_map[query] = expanded
+        return expanded
 
-    # ── Main retrieval ────────────────────────────────────────────────────
+    def _sub_query(self, original, context, hop):
+        prompt = (
+            "Original question: " + original + "\n\n"
+            "Retrieved context (hop " + str(hop) + "):\n" + context + "\n\n"
+            "What ONE specific search query finds the remaining missing information? "
+            "Reply with the query only."
+        )
+        result = _llm_call(prompt, timeout=15, model=self.llm_model)
+        return result if len(result) > 5 else original
 
     def query_llm(self, query, top_k=5):
-        """
-        Full LLM-guided retrieval with parallel Claude calls.
-        Falls back to Tier 1 if Claude unavailable.
-        """
+        """Full LLM-guided retrieval. Falls back to Tier 1 if Claude unavailable."""
         all_results = {}
 
         def _add(results):
@@ -1180,42 +1163,16 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
                 if key not in all_results or r.score > all_results[key].score:
                     all_results[key] = r
 
-        # Step 1: fire decompose + HyDE IN PARALLEL (2 Claude calls at once)
-        hyde_cached = (self._hyde_cache_map or {}).get(query)
-        if hyde_cached:
-            prompts = [self._decompose_prompt(query)] if self.decompose else []
-            results_llm = _llm_call_parallel(prompts, model=self.llm_model,
-                                              max_workers=self.max_workers)
-            sub_questions = self._parse_decompose(results_llm[0] if results_llm else "", query) if self.decompose else [query]
-            hyde_q = hyde_cached
-        else:
-            prompts = []
-            if self.decompose:
-                prompts.append(self._decompose_prompt(query))
-            prompts.append(self._hyde_prompt(query))
+        # Step 1: decompose -> retrieve sub-questions
+        for sq in (self._decompose(query) if self.decompose else [query]):
+            _add(self.query(sq, top_k=top_k, rerank=True))
 
-            results_llm = _llm_call_parallel(prompts, model=self.llm_model,
-                                              max_workers=self.max_workers)
+        # Step 2: HyDE on original query
+        hyde_q = self._hyde_expand(query)
+        if hyde_q != query:
+            _add(self.query(hyde_q, top_k=top_k, rerank=True))
 
-            if self.decompose:
-                sub_questions = self._parse_decompose(results_llm[0], query)
-                hyde_q = self._parse_hyde(results_llm[1] if len(results_llm) > 1 else "", query)
-            else:
-                sub_questions = [query]
-                hyde_q = self._parse_hyde(results_llm[0] if results_llm else "", query)
-
-        # Step 2: retrieve for all queries IN PARALLEL (sub-questions + HyDE + original)
-        retrieval_queries = list(dict.fromkeys(sub_questions + ([hyde_q] if hyde_q != query else []) + [query]))
-
-        with _futures.ThreadPoolExecutor(max_workers=self.max_workers) as ex:
-            futs = {ex.submit(self.query, q, top_k, rerank=True): q for q in retrieval_queries}
-            for fut in _futures.as_completed(futs):
-                try:
-                    _add(fut.result())
-                except Exception:
-                    pass
-
-        # Step 3: agentic hops (sequential — each needs previous context)
+        # Step 3: agentic hops
         current_query = query
         for hop in range(self.hops):
             _add(self.query(current_query, top_k=top_k * 2, rerank=True))
@@ -1224,12 +1181,7 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
                 context = "\n\n".join(
                     "[" + Path(r.source).name + "]: " + r.text for r in top3
                 )
-                current_query = _llm_call(
-                    self._sub_query_prompt(query, context, hop + 1),
-                    timeout=15, model=self.llm_model
-                )
-                if not current_query or len(current_query) < 5:
-                    current_query = query
+                current_query = self._sub_query(query, context, hop + 1)
 
         return sorted(all_results.values(), key=lambda r: r.score, reverse=True)[:top_k]
 
