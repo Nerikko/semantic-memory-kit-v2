@@ -1021,55 +1021,33 @@ class SemanticMemoryEntityLinked(SemanticMemoryAgenticHop):
 
 
 
+
 # ===========================================================================
 # TIER 1 — SemanticMemoryFinal  (fast, no LLM, CPU-only)
-# Best config from benchmark: MiniLM + mxbai reranker + chunk=600, overlap=50
+# Tuned config: MiniLM + ms-marco reranker + chunk=600, overlap=50, pool=50
 # R@2=72%  Latency=~75ms  Zero cost, zero infrastructure
 # ===========================================================================
 
 BEST_CHUNK_SIZE    = 600
 BEST_CHUNK_OVERLAP = 50
 RERANK_POOL        = 50
-MXBAI_RERANKER     = "mixedbread-ai/mxbai-rerank-base-v1"
 
 
 class SemanticMemoryFinal(SemanticMemoryWithRerank):
     """
     Best non-LLM retrieval. No vector DB, no server, CPU-only.
 
-    Config (benchmark-tuned):
-    - all-MiniLM-L6-v2 embeddings (22MB, fast)
-    - mxbai-rerank-base-v1 reranker (stronger than ms-marco-MiniLM)
-    - 50-candidate rerank pool
+    Tuned config (benchmark-selected):
+    - all-MiniLM-L6-v2 embeddings (22MB)
+    - ms-marco-MiniLM-L-6-v2 reranker (22MB)
+    - 50-candidate rerank pool (was 30)
     - chunk=600 chars, overlap=50
 
     HotpotQA: R@2=72%  Latency=~75ms  No LLM, no vector DB.
-    Set use_mxbai=False to fall back to the lighter MiniLM reranker.
     """
 
-    def __init__(self, memory_dir, use_mxbai=True, index_path=None):
-        self._use_mxbai   = use_mxbai
-        self._mxbai_model = None
+    def __init__(self, memory_dir, index_path=None):
         super().__init__(memory_dir, index_path=index_path, rerank_top_n=RERANK_POOL)
-
-    @property
-    def reranker(self):
-        if not self._use_mxbai:
-            return super().reranker
-        if self._mxbai_model is None:
-            try:
-                print("Loading mxbai-rerank-base-v1 (first run, ~300MB)...")
-                from sentence_transformers import CrossEncoder as _CE
-                self._mxbai_model = _CE(MXBAI_RERANKER)
-            except Exception as e:
-                print(f"mxbai failed ({e}), falling back to MiniLM reranker")
-                self._use_mxbai = False
-                return super().reranker
-        return self._mxbai_model
-
-    @reranker.setter
-    def reranker(self, v):
-        pass
 
     def _chunk_text(self, text, source):
         chunks, start = [], 0
@@ -1088,8 +1066,8 @@ class SemanticMemoryFinal(SemanticMemoryWithRerank):
 
 # ===========================================================================
 # TIER 2 — SemanticMemoryLLMFull  (accurate, LLM-guided)
-# Question decomposition + HyDE + 3-hop agentic retrieval
-# R@2=~88-90%  Cost=~3 Claude Haiku calls (~$0.002/query)
+# Decompose + HyDE + 3-hop agentic retrieval on top of Tier 1
+# Target: ~88-90% R@2  Cost: ~3-5 Claude Haiku calls (~$0.002/query)
 # ===========================================================================
 
 
@@ -1138,7 +1116,6 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         self._hyde_cache_map = {} if hyde_cache else None
 
     def _decompose(self, query):
-        """Break question into atomic sub-questions (1 Claude call)."""
         prompt = (
             "Break this question into 2-3 simple sub-questions, each targeting "
             "one specific fact. Return sub-questions only, one per line, no numbering.\n\n"
@@ -1151,7 +1128,6 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         return lines[:3] if lines else [query]
 
     def _hyde_expand(self, query):
-        """Generate hypothetical answer for better embedding (cached)."""
         if self._hyde_cache_map is not None and query in self._hyde_cache_map:
             return self._hyde_cache_map[query]
         prompt = (
@@ -1165,7 +1141,6 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         return expanded
 
     def _sub_query(self, original, context, hop):
-        """Ask Claude what to search next given retrieved context."""
         prompt = (
             "Original question: " + original + "\n\n"
             "Retrieved context (hop " + str(hop) + "):\n" + context + "\n\n"
@@ -1205,7 +1180,7 @@ class SemanticMemoryLLMFull(SemanticMemoryFinal):
         return sorted(all_results.values(), key=lambda r: r.score, reverse=True)[:top_k]
 
     def format_llm(self, query, top_k=3):
-        """Format LLM results as string for prompt injection."""
+        """Format LLM results as string ready for prompt injection."""
         results = self.query_llm(query, top_k=top_k)
         if not results:
             return "[SemanticMemory: no results for '" + query + "']"
